@@ -943,7 +943,7 @@ fn connect_client_with(
     for (spec, host_seed) in &planned {
         let host_pw = if !host_passwords.is_empty() { host_passwords.get(&spec_pgpass_key(config, spec)) } else { None };
         for mut candidate in resolve_host_candidates(config, spec, &mut resolve, *host_seed) {
-            if candidate.get_password().is_none()
+            if candidate.get_password().is_none_or(<[u8]>::is_empty)
                 && let Some(pw) = host_pw
             {
                 candidate.password(pw);
@@ -1204,7 +1204,7 @@ fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Re
     // priority over ambient `PGPASSWORD` and the password file (which only apply when `ask`).
     let mut host_passwords = HostPasswords::new();
     let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
-        if !ask || config.get_password().is_some() {
+        if !ask || config.get_password().is_some_and(|p| !p.is_empty()) {
             return None;
         }
         if let Some(p) = super::duckdb::ambient_password("postgres") {
@@ -4569,6 +4569,25 @@ mod tests {
         msg
     }
 
+    fn accept_within(listener: &std::net::TcpListener, timeout: Duration) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(timeout)).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "timed out waiting for test connection");
+                    std::thread::sleep(Duration::from_millis(5)); // test-wait: poll nonblocking accept until deadline
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
+
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
@@ -4581,7 +4600,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
                 let mut req = [0u8; 8];
                 let _ = stream.read_exact(&mut req);
                 let _ = stream.write_all(b"S");
@@ -4606,14 +4625,14 @@ mod tests {
         let server = std::thread::Builder::new()
             .spawn(move || {
                 // Attempt 1: advertise TLS ('S') then send invalid TLS bytes.
-                let (mut s1, _) = listener.accept().unwrap();
+                let mut s1 = accept_within(&listener, Duration::from_secs(5));
                 let mut req = [0u8; 8];
                 let _ = s1.read_exact(&mut req);
                 let _ = s1.write_all(b"S");
                 let _ = s1.write_all(b"not-tls\r\n");
                 drop(s1);
                 // Attempt 2: decline TLS ('N') under sslmode=prefer, accept startup and session init.
-                let (mut s2, _) = listener.accept().unwrap();
+                let mut s2 = accept_within(&listener, Duration::from_secs(5));
                 let _ = s2.read_exact(&mut req);
                 let _ = s2.write_all(b"N");
                 read_startup(&mut s2);
@@ -4650,7 +4669,7 @@ mod tests {
         let tls_port = tls_reject.local_addr().unwrap().port();
         let t1 = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = tls_reject.accept().unwrap();
+                let mut stream = accept_within(&tls_reject, Duration::from_secs(5));
                 let mut req = [0u8; 8];
                 let _ = stream.read_exact(&mut req);
                 let _ = stream.write_all(b"S");
@@ -4661,7 +4680,7 @@ mod tests {
         let login_port = login_reject.local_addr().unwrap().port();
         let t2 = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = login_reject.accept().unwrap();
+                let mut stream = accept_within(&login_reject, Duration::from_secs(5));
                 let mut req = [0u8; 8];
                 let _ = stream.read_exact(&mut req);
                 let _ = stream.write_all(b"N");
@@ -4683,7 +4702,7 @@ mod tests {
         let port1 = auth_fail.local_addr().unwrap().port();
         let s1 = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = auth_fail.accept().unwrap();
+                let mut stream = accept_within(&auth_fail, Duration::from_secs(5));
                 read_startup(&mut stream);
                 let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
             })
@@ -4692,7 +4711,7 @@ mod tests {
         let port2 = init_drop.local_addr().unwrap().port();
         let s2 = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = init_drop.accept().unwrap();
+                let mut stream = accept_within(&init_drop, Duration::from_secs(5));
                 read_startup(&mut stream);
                 // AuthenticationOk + ReadyForQuery, then disconnect when session init query arrives.
                 let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
@@ -4714,7 +4733,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
                 read_startup(&mut stream);
                 // AuthenticationKerberosV5 ('R', len=8, code=2)
                 let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
@@ -4739,7 +4758,7 @@ mod tests {
         let server_events = events.clone();
         let server = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_within(&listener, Duration::from_secs(5));
                 read_startup(&mut stream);
                 server_events.lock().unwrap().push("attempt:one.invalid".into());
                 // Drop stream so client receives EOF and moves on to host 2.
@@ -4766,7 +4785,7 @@ mod tests {
         let port2 = listener2.local_addr().unwrap().port();
         let server2 = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = listener2.accept().unwrap();
+                let mut stream = accept_within(&listener2, Duration::from_secs(5));
                 read_startup(&mut stream);
                 let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
             })
@@ -4807,7 +4826,7 @@ mod tests {
         let saw_a_clone = saw_a_pw.clone();
         let s_a = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = host_a.accept().unwrap();
+                let mut stream = accept_within(&host_a, Duration::from_secs(5));
                 read_startup(&mut stream);
                 // AuthenticationCleartextPassword ('R', len=8, code=3)
                 let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
@@ -4825,7 +4844,7 @@ mod tests {
         let saw_b_clone = saw_b_pw.clone();
         let s_b = std::thread::Builder::new()
             .spawn(move || {
-                let (mut stream, _) = host_b.accept().unwrap();
+                let mut stream = accept_within(&host_b, Duration::from_secs(5));
                 read_startup(&mut stream);
                 // Request cleartext password: client has no password for host B, so it must fail
                 // with password missing instead of sending host A's secret.
@@ -4868,41 +4887,44 @@ mod tests {
         let self_overlap = DataError::Format("echo ababababa end".into()).redact_secrets(&["ababa"]);
         assert_eq!(self_overlap.to_string(), "echo ******** end");
 
-        // An explicit password in the DSN is kept over host_passwords.
-        let host_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port_c = host_c.local_addr().unwrap().port();
-        let saw_c_pw = Arc::new(Mutex::new(None::<String>));
-        let saw_c_clone = saw_c_pw.clone();
-        let s_c = std::thread::Builder::new()
-            .spawn(move || {
-                let (mut stream, _) = host_c.accept().unwrap();
-                read_startup(&mut stream);
-                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
-                let mut tag = [0u8; 5];
-                if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
-                    let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
-                    let mut pw = vec![0u8; len.saturating_sub(4)];
-                    if stream.read_exact(&mut pw).is_ok() {
-                        *saw_c_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+        // An explicit non-empty password in the DSN is kept over host_passwords, while an empty
+        // `password=''` falls back to host_passwords as in libpq.
+        for (dsn_pw, expected) in [("from-dsn", "from-dsn"), ("''", "from-pgpass")] {
+            let host_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port_c = host_c.local_addr().unwrap().port();
+            let saw_c_pw = Arc::new(Mutex::new(None::<String>));
+            let saw_c_clone = saw_c_pw.clone();
+            let s_c = std::thread::Builder::new()
+                .spawn(move || {
+                    let mut stream = accept_within(&host_c, Duration::from_secs(5));
+                    read_startup(&mut stream);
+                    let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                    let mut tag = [0u8; 5];
+                    if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
+                        let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
+                        let mut pw = vec![0u8; len.saturating_sub(4)];
+                        if stream.read_exact(&mut pw).is_ok() {
+                            *saw_c_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+                        }
                     }
-                }
-                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
-            })
-            .unwrap();
-        let (dsn_pw_cfg, dsn_pw_tls) =
-            config(&format!("host=c.invalid port={port_c} dbname=gis user=me password=from-dsn sslmode=disable")).unwrap();
-        let mut pgpass_for_c = HostPasswords::new();
-        pgpass_for_c.insert(("c.invalid".into(), port_c), "from-pgpass".into());
-        let _ = connect_client_with(
-            &dsn_pw_cfg,
-            &pgpass_for_c,
-            &dsn_pw_tls,
-            false,
-            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
-            None,
-        );
-        s_c.join().unwrap();
-        assert_eq!(saw_c_pw.lock().unwrap().as_deref(), Some("from-dsn"));
+                    let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+                })
+                .unwrap();
+            let (dsn_pw_cfg, dsn_pw_tls) =
+                config(&format!("host=c.invalid port={port_c} dbname=gis user=me password={dsn_pw} sslmode=disable")).unwrap();
+            let mut pgpass_for_c = HostPasswords::new();
+            pgpass_for_c.insert(("c.invalid".into(), port_c), "from-pgpass".into());
+            let _ = connect_client_with(
+                &dsn_pw_cfg,
+                &pgpass_for_c,
+                &dsn_pw_tls,
+                false,
+                |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+                None,
+            );
+            s_c.join().unwrap();
+            assert_eq!(saw_c_pw.lock().unwrap().as_deref(), Some(expected));
+        }
     }
 
     #[test]
