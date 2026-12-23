@@ -295,12 +295,17 @@ enum Tls {
     Verified(Option<std::path::PathBuf>),
 }
 
+/// Host-scoped passwords from libpq's password file, keyed by `(pgpass_host, port)` so a
+/// multi-host connection never hands one endpoint's password-file entry to another.
+type HostPasswords = std::collections::BTreeMap<(String, u16), String>;
+
 /// A connection to a server, shared by every layer read from it (a database of many tables
 /// shouldn't take as many of its connections): a small pool of clients
 /// ([`Pool::read_size`], one for a connection that saves), each statement or transaction on one
 /// of them, so a slow read holds up the other layers only when every client is busy.
 pub struct Conn {
     config: postgres::Config,
+    host_passwords: HostPasswords,
     tls: Tls,
     /// Whether the connection isn't encrypted (`sslmode=disable`, or `prefer` when the server
     /// offered no TLS). Once one of its clients is encrypted it stays encrypted: it never goes
@@ -337,6 +342,7 @@ impl Conn {
         let first = first.map(|client| PgClient { client, plain, epoch: 0 });
         Conn {
             config,
+            host_passwords: HostPasswords::new(),
             tls,
             plain: AtomicBool::new(plain),
             writable,
@@ -344,6 +350,15 @@ impl Conn {
             reconnect_gen: std::sync::atomic::AtomicU64::new(0),
             clients: Pool::new(size, first),
         }
+    }
+
+    fn with_host_passwords(mut self, host_passwords: HostPasswords) -> Self {
+        self.host_passwords = host_passwords;
+        self
+    }
+
+    fn redact(&self, error: DataError) -> DataError {
+        redacted_with(&self.config, &self.host_passwords, error)
     }
 
     /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
@@ -416,7 +431,7 @@ impl Conn {
 
     fn reconnect_client(&self) -> Result<PgClient> {
         let cfg = self.reconnect_cfg();
-        let (mut client, plain) = open_client(&cfg, &self.tls, self.writable)?;
+        let (mut client, plain) = open_client(&cfg, &self.host_passwords, &self.tls, self.writable)?;
         self.admit(plain)?;
         let new_id = server_identity_on(&mut client).ok().flatten();
         let mut slot = self.server_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -443,7 +458,7 @@ impl Conn {
             let client = &mut lease.client.as_mut().ok_or_else(|| DataError::Format("not connected".into()))?.client;
             let r = f(client);
             if !client.is_closed() || attempt == 1 || r.is_ok() {
-                return r.map_err(|e| redacted(&self.config, err(e)));
+                return r.map_err(|e| self.redact(err(e)));
             }
             // The closed client isn't given back; the next is taken like any other.
             drop(lease);
@@ -484,7 +499,7 @@ impl Conn {
             Err(_) if dropped => {
                 Err(DataError::Format(format!("the connection dropped during the {during}: it may have been {done}, so check the table")))
             }
-            Err(e) => Err(redacted(&self.config, err(e))),
+            Err(e) => Err(self.redact(err(e))),
         }
     }
 
@@ -506,7 +521,7 @@ impl Conn {
             let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
             match r {
                 Some(Ok(v)) => return Ok(v),
-                Some(Err(e)) if attempt == 1 || !closed => return Err(redacted(&self.config, err(e))),
+                Some(Err(e)) if attempt == 1 || !closed => return Err(self.redact(err(e))),
                 _ => {}
             }
             drop(lease);
@@ -533,7 +548,7 @@ impl Conn {
                 let plain = leased.plain;
                 match leased.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start() {
                     // A walk that failed is rolled back as `t` goes, before its client is let go.
-                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| redacted(&self.config, err(e))))),
+                    Ok(mut t) => Ok(f(&mut t, plain).and_then(|r| t.commit().map(|()| r).map_err(|e| self.redact(err(e))))),
                     Err(e) => Err(e),
                 }
             };
@@ -548,7 +563,7 @@ impl Conn {
             };
             let closed = lease.client.as_ref().is_none_or(|c| c.client.is_closed());
             if attempt == 1 || !closed {
-                return Err(redacted(&self.config, err(e)));
+                return Err(self.redact(err(e)));
             }
             // The closed client isn't given back; the next is taken like any other.
             drop(lease);
@@ -609,8 +624,8 @@ impl Drop for Snapshot<'_> {
 }
 
 /// Connects, with the password taken out of any error: a server or the client may echo what it was given.
-fn open_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
-    connect_client(config, tls, writable).map_err(|e| redacted(config, e))
+fn open_client(config: &postgres::Config, host_passwords: &HostPasswords, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
+    connect_client(config, host_passwords, tls, writable).map_err(|e| redacted_with(config, host_passwords, e))
 }
 
 fn redacted(config: &postgres::Config, error: DataError) -> DataError {
@@ -618,6 +633,14 @@ fn redacted(config: &postgres::Config, error: DataError) -> DataError {
         Some(password) => error.redact_secret(password),
         None => error,
     }
+}
+
+fn redacted_with(config: &postgres::Config, host_passwords: &HostPasswords, mut error: DataError) -> DataError {
+    error = redacted(config, error);
+    for password in host_passwords.values() {
+        error = error.redact_secret(password);
+    }
+    error
 }
 
 /// One configured host/address paired with its port, before any DNS resolution.
@@ -739,31 +762,43 @@ fn resolve_host_candidates(
     }
 }
 
+fn load_balance_seed(config: &postgres::Config) -> Option<u64> {
+    (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed)
+}
+
+/// Configured hosts in attempt order, paired with their per-host address shuffle seed (if any).
+fn planned_hosts(config: &postgres::Config, shuffle_seed: Option<u64>) -> Vec<(HostSpec<'_>, Option<u64>)> {
+    let mut specs = host_specs(config);
+    if let Some(seed) = shuffle_seed {
+        shuffle_with(&mut specs, seed);
+    }
+    specs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            let host_seed = shuffle_seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            (spec, host_seed)
+        })
+        .collect()
+}
+
 /// Every address the configured hosts name, one connection setting each: libpq stops trying a
 /// host's addresses once one gives an answer, so a refused login is not hidden by a later
 /// address that refuses the connection (#5371).
 #[cfg(test)]
 fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
-    let mut specs = host_specs(config);
-    let seed = (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed);
-    if let Some(s) = seed {
-        shuffle_with(&mut specs, s);
-    }
+    let seed = load_balance_seed(config);
     let mut resolve = default_resolve;
-    let mut candidates = Vec::new();
-    for (idx, spec) in specs.iter().enumerate() {
-        let host_seed = seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        candidates.extend(resolve_host_candidates(config, spec, &mut resolve, host_seed));
-    }
-    candidates
+    planned_hosts(config, seed)
+        .iter()
+        .flat_map(|(spec, host_seed)| resolve_host_candidates(config, spec, &mut resolve, *host_seed))
+        .collect()
 }
 
-/// Whether `e` came from TLS negotiation, authentication, or the server itself rather than a
+/// Whether `e` came from TLS negotiation or an unsupported authentication method rather than a
 /// transport failure (matches `tokio-postgres`'s `Kind::Tls` / `Kind::Authentication` Display text).
-fn is_protocol_error(e: &postgres::Error) -> bool {
-    refused_login(e)
-        || e.as_db_error().is_some()
-        || matches!(e.to_string().as_str(), "error performing TLS handshake" | "authentication error")
+fn is_tls_or_auth_error(e: &postgres::Error) -> bool {
+    matches!(e.to_string().as_str(), "error performing TLS handshake" | "authentication error")
 }
 
 /// [`connect_candidates`]'s copy of the connection settings for one host address.
@@ -841,13 +876,19 @@ fn connect_error(e: postgres::Error) -> DataError {
 /// statement timeout, full float precision, and dates as ISO text in UTC. The second value says
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
 /// no TLS).
-fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
-    let seed = (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed);
-    connect_client_with(config, tls, writable, default_resolve, seed)
+fn connect_client(
+    config: &postgres::Config,
+    host_passwords: &HostPasswords,
+    tls: &Tls,
+    writable: bool,
+) -> Result<(postgres::Client, bool)> {
+    let seed = load_balance_seed(config);
+    connect_client_with(config, host_passwords, tls, writable, default_resolve, seed)
 }
 
 fn connect_client_with(
     config: &postgres::Config,
+    host_passwords: &HostPasswords,
     tls: &Tls,
     writable: bool,
     mut resolve: impl FnMut(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
@@ -857,16 +898,19 @@ fn connect_client_with(
         Tls::Disable => None,
         Tls::Unverified | Tls::Verified(_) => Some(rustls_config(tls)?),
     };
-    let mut specs = host_specs(config);
-    if let Some(seed) = shuffle_seed {
-        shuffle_with(&mut specs, seed);
-    }
-    let multi_host = specs.len() > 1;
+    let planned = planned_hosts(config, shuffle_seed);
+    let multi_host = planned.len() > 1;
+    let mut login_error = None;
     let mut preferred_error = None;
     let mut last_error = None;
-    for (idx, spec) in specs.iter().enumerate() {
-        let host_seed = shuffle_seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        for candidate in resolve_host_candidates(config, spec, &mut resolve, host_seed) {
+    for (spec, host_seed) in &planned {
+        let host_pw = if !host_passwords.is_empty() { host_passwords.get(&spec_pgpass_key(config, spec)) } else { None };
+        for mut candidate in resolve_host_candidates(config, spec, &mut resolve, *host_seed) {
+            if candidate.get_password().is_none()
+                && let Some(pw) = host_pw
+            {
+                candidate.password(pw);
+            }
             let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let attempt = match &tls_config {
                 None => candidate.connect(postgres::NoTls),
@@ -878,12 +922,23 @@ fn connect_client_with(
             let mut client = match attempt {
                 Ok(client) => client,
                 Err(e) => {
-                    if is_protocol_error(&e) {
+                    if refused_login(&e) {
+                        if !multi_host {
+                            return Err(connect_error(e));
+                        }
+                        login_error.get_or_insert(e);
+                        break;
+                    }
+                    if e.as_db_error().is_some() {
                         if !multi_host {
                             return Err(connect_error(e));
                         }
                         preferred_error.get_or_insert(e);
                         break;
+                    }
+                    if is_tls_or_auth_error(&e) {
+                        preferred_error.get_or_insert(e);
+                        continue;
                     }
                     last_error = Some(e);
                     continue;
@@ -897,15 +952,34 @@ fn connect_client_with(
             let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
             // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
             // (`+00`), so a date-time with a zone reads as that instant.
-            client
-                .batch_execute(&format!(
-                    "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
-                ))
-                .map_err(err)?;
+            if let Err(e) = client.batch_execute(&format!(
+                "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
+            )) {
+                if refused_login(&e) {
+                    if !multi_host {
+                        return Err(connect_error(e));
+                    }
+                    login_error.get_or_insert(e);
+                    break;
+                }
+                if e.as_db_error().is_some() {
+                    if !multi_host {
+                        return Err(err(e));
+                    }
+                    preferred_error.get_or_insert(e);
+                    break;
+                }
+                last_error = Some(e);
+                continue;
+            }
             return Ok((client, plain));
         }
     }
-    Err(preferred_error.or(last_error).map(connect_error).unwrap_or_else(|| DataError::Format("no host to connect to".into())))
+    Err(login_error
+        .or(preferred_error)
+        .or(last_error)
+        .map(connect_error)
+        .unwrap_or_else(|| DataError::Format("no host to connect to".into())))
 }
 
 /// Tracks whether the final socket connected by `tokio-postgres` completed a TLS handshake,
@@ -1037,9 +1111,16 @@ fn tls_note(tls: &Tls, plain: bool) -> Option<&'static str> {
     }
 }
 
+/// Credentials that identify a live connection pool entry.
+#[derive(Clone, PartialEq, Eq)]
+enum LiveAuth {
+    Shared(Option<String>),
+    PerHost(HostPasswords),
+}
+
 /// A live connection: its connection string, the password it was opened with, and whether it
 /// writes.
-type Live = (String, Option<String>, bool, Weak<Conn>);
+type Live = (String, LiveAuth, bool, Weak<Conn>);
 
 /// Live connections, so layers of one server share one.
 fn live() -> &'static Mutex<Vec<Live>> {
@@ -1070,14 +1151,14 @@ pub fn connect_writable(dsn: &str, ask: bool) -> Result<Arc<Conn>> {
     connect_as(dsn, ask, true)
 }
 
-fn find_live(live: &mut Vec<Live>, dsn: &str, password: &Option<String>, writable: bool) -> Option<Arc<Conn>> {
+fn find_live(live: &mut Vec<Live>, dsn: &str, password: &LiveAuth, writable: bool) -> Option<Arc<Conn>> {
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     live.iter()
         .filter(|(d, p, wr, _)| d == dsn && p == password && *wr == writable)
         .find_map(|(_, _, _, w)| w.upgrade().filter(|c| c.has_open_client()))
 }
 
-fn finish_live(live: &mut Vec<Live>, dsn: &str, password: Option<String>, writable: bool, conn: Arc<Conn>) -> Arc<Conn> {
+fn finish_live(live: &mut Vec<Live>, dsn: &str, password: LiveAuth, writable: bool, conn: Arc<Conn>) -> Arc<Conn> {
     let want_plain = conn.is_plain();
     live.retain(|(_, _, _, w)| w.strong_count() > 0);
     if let Some(c) = live
@@ -1110,26 +1191,34 @@ fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
 
 fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
-    let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
-        if !ask {
-            return None;
-        }
-        super::duckdb::ambient_password("postgres").or_else(|| pgpass(&config))
-    });
+    let explicit_password = given
+        .map(str::to_string)
+        .or_else(|| super::duckdb::remembered_password(dsn))
+        .or_else(|| ask.then(|| super::duckdb::ambient_password("postgres")).flatten());
+    let mut host_passwords = HostPasswords::new();
+    let password = if explicit_password.is_some() || config.get_password().is_some() || !ask {
+        explicit_password
+    } else if host_specs(&config).len() <= 1 {
+        pgpass(&config)
+    } else {
+        host_passwords = pgpass_for_hosts(&config);
+        None
+    };
+    let live_auth = if !host_passwords.is_empty() { LiveAuth::PerHost(host_passwords.clone()) } else { LiveAuth::Shared(password.clone()) };
     // A connection opened with another password (one given since) or one whose client already
     // closed isn't shared.
-    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &password, writable) {
+    if let Some(c) = find_live(&mut live().lock().unwrap_or_else(|e| e.into_inner()), dsn, &live_auth, writable) {
         return Ok(c);
     }
     if let Some(p) = &password {
         config.password(p);
     }
     // Connecting can take as long as the timeout: other connections don't wait for it.
-    let (client, plain) = open_client(&config, &tls, writable)?;
-    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)));
+    let (client, plain) = open_client(&config, &host_passwords, &tls, writable)?;
+    let conn = Arc::new(Conn::new(config, tls, plain, writable, Some(client)).with_host_passwords(host_passwords));
     let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
     // Another layer may have connected meanwhile; stale closed or downgraded slots are replaced.
-    Ok(finish_live(&mut live, dsn, password, writable, conn))
+    Ok(finish_live(&mut live, dsn, live_auth, writable, conn))
 }
 
 /// A connection string's client configuration, with libpq's defaults (`PGHOST`, `PGPORT`,
@@ -1203,6 +1292,15 @@ fn config(dsn: &str) -> Result<(postgres::Config, Tls)> {
                         c.connect_timeout(Duration::from_secs(s.unsigned_abs()));
                     }
                 }
+                "load_balance_hosts" => match v.trim().to_ascii_lowercase().as_str() {
+                    "disable" => {
+                        c.load_balance_hosts(postgres::config::LoadBalanceHosts::Disable);
+                    }
+                    "random" => {
+                        c.load_balance_hosts(postgres::config::LoadBalanceHosts::Random);
+                    }
+                    other => return Err(DataError::Format(format!("the connection: load_balance_hosts '{other}'"))),
+                },
                 "sslmode" => sslmode = Some(v.to_ascii_lowercase()),
                 "sslrootcert" => rootcert = Some(v),
                 _ => {}
@@ -1264,9 +1362,7 @@ const IGNORED: &[&str] = &["sslcert", "sslkey", "sslcrl", "gssencmode", "sslcomp
 #[cfg(unix)]
 const DEFAULT_SOCKET_DIRS: &[&str] = &["/var/run/postgresql", "/run/postgresql", "/tmp"];
 
-/// The password for a connection in libpq's password file (`PGPASSFILE`, else `~/.pgpass`, or
-/// `%APPDATA%\postgresql\pgpass.conf`), which libpq ignores when others can read it.
-fn pgpass(config: &postgres::Config) -> Option<String> {
+fn read_pgpass_file() -> Option<String> {
     let path = std::env::var_os("PGPASSFILE").map(std::path::PathBuf::from).or_else(|| {
         if cfg!(windows) {
             std::env::var_os("APPDATA").map(|a| std::path::Path::new(&a).join("postgresql").join("pgpass.conf"))
@@ -1281,12 +1377,58 @@ fn pgpass(config: &postgres::Config) -> Option<String> {
             return None;
         }
     }
-    let text = std::fs::read_to_string(&path).ok()?;
+    std::fs::read_to_string(&path).ok()
+}
+
+/// The password for a connection in libpq's password file (`PGPASSFILE`, else `~/.pgpass`, or
+/// `%APPDATA%\postgresql\pgpass.conf`), which libpq ignores when others can read it.
+fn pgpass(config: &postgres::Config) -> Option<String> {
+    let text = read_pgpass_file()?;
     let host = pgpass_host(config);
     let port = config.get_ports().first().copied().unwrap_or(5432).to_string();
     let user = config.get_user().unwrap_or_default().to_string();
     let db = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
     pgpass_find(&text, &[&host, &port, &db, &user])
+}
+
+/// The `(host, port)` key a password file uses for one configured host spec.
+fn spec_pgpass_key(config: &postgres::Config, spec: &HostSpec<'_>) -> (String, u16) {
+    match *spec {
+        HostSpec::Addr { host, addr, port } => (host.map(str::to_string).unwrap_or_else(|| addr.to_string()), port),
+        HostSpec::Tcp { name, port } => (name.to_string(), port),
+        #[cfg(unix)]
+        HostSpec::Unix { path, port } => {
+            let host = if DEFAULT_SOCKET_DIRS.iter().any(|d| path == std::path::Path::new(d)) {
+                "localhost".into()
+            } else {
+                path.display().to_string()
+            };
+            (host, port)
+        }
+        HostSpec::Raw => (pgpass_host(config), config.get_ports().first().copied().unwrap_or(5432)),
+    }
+}
+
+/// Host-scoped password-file entries matching the endpoints configured in `config`.
+fn pgpass_for_hosts(config: &postgres::Config) -> HostPasswords {
+    let Some(text) = read_pgpass_file() else {
+        return HostPasswords::new();
+    };
+    pgpass_for_hosts_in(&text, config)
+}
+
+fn pgpass_for_hosts_in(text: &str, config: &postgres::Config) -> HostPasswords {
+    let user = config.get_user().unwrap_or_default().to_string();
+    let db = config.get_dbname().map(str::to_string).unwrap_or_else(|| user.clone());
+    let mut out = HostPasswords::new();
+    for spec in host_specs(config) {
+        let (host, port) = spec_pgpass_key(config, &spec);
+        let port_s = port.to_string();
+        if let Some(pw) = pgpass_find(text, &[&host, &port_s, &db, &user]) {
+            out.insert((host, port), pw);
+        }
+    }
+    out
 }
 
 /// The host a password file names a connection by.
@@ -2968,8 +3110,8 @@ impl PostgisSource {
                 }
             });
             let sent = match made {
-                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
-                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| redacted(&self.conn.config, err(e)).to_string()),
+                Ok(None) => token.cancel_query(postgres::NoTls).map_err(|e| self.conn.redact(err(e)).to_string()),
+                Ok(Some(c)) => token.cancel_query(c.clone()).map_err(|e| self.conn.redact(err(e)).to_string()),
                 Err(e) => Err(e.clone()),
             };
             let mut s = sends.lock().unwrap_or_else(|e| e.into_inner());
@@ -2990,7 +3132,7 @@ impl PostgisSource {
             if e.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
                 stopped.set(true);
             }
-            redacted(&self.conn.config, err(e))
+            self.conn.redact(err(e))
         };
         let (say, listen) = std::sync::mpsc::channel::<Say>();
         let walked = std::thread::scope(|scope| {
@@ -3891,7 +4033,7 @@ mod tests {
         assert_eq!(dropped_plain.reconnect_cfg().get_ssl_mode(), postgres::config::SslMode::Prefer);
 
         let dsn = "host=db.example dbname=gis user=me";
-        let pw = None;
+        let pw = LiveAuth::Shared(None);
         let mut pool: Vec<Live> = vec![(dsn.to_string(), pw.clone(), false, Arc::downgrade(&dropped_tls))];
         assert!(find_live(&mut pool, dsn, &pw, false).is_none());
         let replaced = finish_live(&mut pool, dsn, pw.clone(), false, dropped_plain.clone());
@@ -4387,6 +4529,33 @@ mod tests {
         }
     }
 
+    fn read_startup(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut hdr = [0u8; 4];
+        if stream.read_exact(&mut hdr).is_ok() {
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut rest = vec![0u8; len.saturating_sub(4)];
+            let _ = stream.read_exact(&mut rest);
+        }
+    }
+
+    fn pg_error_response(sqlstate: &str, message: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(b'S');
+        body.extend_from_slice(b"FATAL\0");
+        body.push(b'C');
+        body.extend_from_slice(sqlstate.as_bytes());
+        body.push(0);
+        body.push(b'M');
+        body.extend_from_slice(message.as_bytes());
+        body.push(0);
+        body.push(0);
+        let mut msg = vec![b'E'];
+        msg.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        msg.extend_from_slice(&body);
+        msg
+    }
+
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
@@ -4408,59 +4577,192 @@ mod tests {
             .unwrap();
         let dead = closed_port();
         let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=require")).unwrap();
-        let err = connect_client_with(&cfg, &tls, false, default_resolve, None).err().unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
         server.join().unwrap();
         assert!(err.to_string().contains("TLS handshake"), "expected TLS error, got: {err}");
     }
 
     #[test]
-    fn unsupported_auth_error_survives_later_connection_refused() {
+    fn single_host_tls_error_tries_next_address_and_preserves_login_or_tls() {
         use std::io::{Read, Write};
+        // Single host resolving to two addresses: address 1 fails TLS handshake, address 2
+        // completes startup and session initialization -> connection succeeds instead of stopping
+        // after address 1.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                // Attempt 1: advertise TLS ('S') then send invalid TLS bytes.
+                let (mut s1, _) = listener.accept().unwrap();
+                let mut req = [0u8; 8];
+                let _ = s1.read_exact(&mut req);
+                let _ = s1.write_all(b"S");
+                let _ = s1.write_all(b"not-tls\r\n");
+                drop(s1);
+                // Attempt 2: decline TLS ('N') under sslmode=prefer, accept startup and session init.
+                let (mut s2, _) = listener.accept().unwrap();
+                let _ = s2.read_exact(&mut req);
+                let _ = s2.write_all(b"N");
+                read_startup(&mut s2);
+                let _ = s2.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+                // Read simple query message from `batch_execute` ('Q' + 4-byte length + SQL).
+                let mut qhdr = [0u8; 5];
+                if s2.read_exact(&mut qhdr).is_ok() {
+                    let len = u32::from_be_bytes([qhdr[1], qhdr[2], qhdr[3], qhdr[4]]) as usize;
+                    let mut rest = vec![0u8; len.saturating_sub(4)];
+                    let _ = s2.read_exact(&mut rest);
+                }
+                let _ = s2.write_all(&[b'C', 0, 0, 0, 8, b'S', b'E', b'T', 0, b'Z', 0, 0, 0, 5, b'I']);
+                let mut drain = [0u8; 16];
+                let _ = s2.read(&mut drain);
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("host=dual.invalid port={port} user=me sslmode=prefer")).unwrap();
+        let (client, plain) = connect_client_with(
+            &cfg,
+            &HostPasswords::new(),
+            &tls,
+            false,
+            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+            None,
+        )
+        .unwrap();
+        assert!(plain);
+        drop(client);
+        server.join().unwrap();
+
+        // Multi-host: host 1 fails TLS handshake, host 2 rejects password (`28P01`). The login
+        // refusal (`DataError::Login`) must not be hidden by the earlier TLS error.
+        let tls_reject = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_reject.local_addr().unwrap().port();
+        let t1 = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = tls_reject.accept().unwrap();
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"S");
+                let _ = stream.write_all(b"not-tls\r\n");
+            })
+            .unwrap();
+        let login_reject = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let login_port = login_reject.local_addr().unwrap().port();
+        let t2 = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = login_reject.accept().unwrap();
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"N");
+                read_startup(&mut stream);
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={tls_port},{login_port} user=me sslmode=prefer")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+    }
+
+    #[test]
+    fn login_error_survives_later_session_init_disconnect() {
+        use std::io::{Read, Write};
+        let auth_fail = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = auth_fail.local_addr().unwrap().port();
+        let s1 = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = auth_fail.accept().unwrap();
+                read_startup(&mut stream);
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let init_drop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = init_drop.local_addr().unwrap().port();
+        let s2 = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = init_drop.accept().unwrap();
+                read_startup(&mut stream);
+                // AuthenticationOk + ReadyForQuery, then disconnect when session init query arrives.
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']);
+                let mut q = [0u8; 1];
+                let _ = stream.read(&mut q);
+            })
+            .unwrap();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port1},{port2} user=me sslmode=disable")).unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
+        s1.join().unwrap();
+        s2.join().unwrap();
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+    }
+
+    #[test]
+    fn unsupported_auth_error_survives_later_connection_refused() {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::Builder::new()
             .spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut hdr = [0u8; 4];
-                if stream.read_exact(&mut hdr).is_ok() {
-                    let len = u32::from_be_bytes(hdr) as usize;
-                    let mut rest = vec![0u8; len.saturating_sub(4)];
-                    let _ = stream.read_exact(&mut rest);
-                }
+                read_startup(&mut stream);
                 // AuthenticationKerberosV5 ('R', len=8, code=2)
                 let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
             })
             .unwrap();
         let dead = closed_port();
         let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=disable")).unwrap();
-        let err = connect_client_with(&cfg, &tls, false, default_resolve, None).err().unwrap();
+        let err = connect_client_with(&cfg, &HostPasswords::new(), &tls, false, default_resolve, None).err().unwrap();
         server.join().unwrap();
         let msg = err.to_string();
-        assert!(msg.contains("authentication error") || msg.contains("unsupported authentication"), "expected auth error, got: {msg}");
+        assert!(msg.contains("authentication error"), "expected auth error, got: {msg}");
     }
 
     #[test]
     fn connect_client_resolves_hosts_lazily() {
-        use std::io::{Read, Write};
+        use std::io::Write;
+        // Multi-host: host 1 is attempted before host 2 is resolved (an eager implementation
+        // would log resolve:two.invalid before attempt:one.invalid).
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port1 = listener.local_addr().unwrap().port();
+        let server_events = events.clone();
         let server = std::thread::Builder::new()
             .spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut hdr = [0u8; 4];
-                if stream.read_exact(&mut hdr).is_ok() {
-                    let len = u32::from_be_bytes(hdr) as usize;
-                    let mut rest = vec![0u8; len.saturating_sub(4)];
-                    let _ = stream.read_exact(&mut rest);
-                }
-                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+                read_startup(&mut stream);
+                server_events.lock().unwrap().push("attempt:one.invalid".into());
+                // Drop stream so client receives EOF and moves on to host 2.
             })
             .unwrap();
         let dead = closed_port();
-        let (single_cfg, single_tls) = config(&format!("host=first.invalid port={port} user=me sslmode=disable")).unwrap();
+        let (multi_cfg, multi_tls) = config(&format!("host=one.invalid,two.invalid port={port1},{dead} user=me sslmode=disable")).unwrap();
+        let _ = connect_client_with(
+            &multi_cfg,
+            &HostPasswords::new(),
+            &multi_tls,
+            false,
+            |name, _| {
+                events.lock().unwrap().push(format!("resolve:{name}"));
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            },
+            None,
+        );
+        server.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), vec!["resolve:one.invalid", "attempt:one.invalid", "resolve:two.invalid"]);
+
+        // Single-host: only the configured host is resolved.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener2.accept().unwrap();
+                read_startup(&mut stream);
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+            })
+            .unwrap();
+        let (single_cfg, single_tls) = config(&format!("host=first.invalid port={port2} user=me sslmode=disable")).unwrap();
         let mut seen_single = Vec::new();
         let _ = connect_client_with(
             &single_cfg,
+            &HostPasswords::new(),
             &single_tls,
             false,
             |name, p| {
@@ -4469,23 +4771,76 @@ mod tests {
             },
             None,
         );
-        server.join().unwrap();
-        assert_eq!(seen_single, vec![("first.invalid".to_string(), port)]);
+        server2.join().unwrap();
+        assert_eq!(seen_single, vec![("first.invalid".to_string(), port2)]);
+    }
 
-        // Multi-host resolves host 2 only after host 1 has been attempted.
-        let (multi_cfg, multi_tls) = config(&format!("host=one.invalid,two.invalid port={dead},{dead} user=me sslmode=disable")).unwrap();
-        let mut seen_multi = Vec::new();
-        let _ = connect_client_with(
-            &multi_cfg,
-            &multi_tls,
+    #[test]
+    fn multi_host_pgpass_scopes_passwords_to_matching_host() {
+        use std::io::{Read, Write};
+        let host_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = host_a.local_addr().unwrap().port();
+        let host_b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = host_b.local_addr().unwrap().port();
+        let pgpass_text = format!("a.invalid:{port_a}:gis:me:secret-for-a\n");
+
+        let (cfg, tls) = config(&format!("host=a.invalid,b.invalid port={port_a},{port_b} dbname=gis user=me sslmode=disable")).unwrap();
+        let host_passwords = pgpass_for_hosts_in(&pgpass_text, &cfg);
+        assert_eq!(host_passwords.get(&("a.invalid".into(), port_a)).map(String::as_str), Some("secret-for-a"));
+        assert!(!host_passwords.contains_key(&("b.invalid".into(), port_b)));
+
+        let saw_a_pw = Arc::new(Mutex::new(None::<String>));
+        let saw_b_pw = Arc::new(Mutex::new(None::<String>));
+        let saw_a_clone = saw_a_pw.clone();
+        let s_a = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = host_a.accept().unwrap();
+                read_startup(&mut stream);
+                // AuthenticationCleartextPassword ('R', len=8, code=3)
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                let mut tag = [0u8; 5];
+                if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
+                    let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
+                    let mut pw = vec![0u8; len.saturating_sub(4)];
+                    if stream.read_exact(&mut pw).is_ok() {
+                        *saw_a_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+                    }
+                }
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let saw_b_clone = saw_b_pw.clone();
+        let s_b = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = host_b.accept().unwrap();
+                read_startup(&mut stream);
+                // Request cleartext password: client has no password for host B, so it must fail
+                // with password missing instead of sending host A's secret.
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf)
+                    && n > 0
+                {
+                    *saw_b_clone.lock().unwrap() = Some(String::from_utf8_lossy(&buf[..n]).to_string());
+                }
+            })
+            .unwrap();
+
+        let err = connect_client_with(
+            &cfg,
+            &host_passwords,
+            &tls,
             false,
-            |name, p| {
-                seen_multi.push((name.to_string(), p));
-                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
-            },
+            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
             None,
-        );
-        assert_eq!(seen_multi, vec![("one.invalid".to_string(), dead), ("two.invalid".to_string(), dead)]);
+        )
+        .err()
+        .unwrap();
+        s_a.join().unwrap();
+        s_b.join().unwrap();
+        assert_eq!(saw_a_pw.lock().unwrap().as_deref(), Some("secret-for-a"));
+        assert!(saw_b_pw.lock().unwrap().is_none(), "host B must never receive host A's password");
+        assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
     }
 
     #[test]
@@ -4502,24 +4857,33 @@ mod tests {
             .collect();
         assert_eq!(pairs, vec![("a", 5433), ("b", 5434), ("c", 5435), ("d", 5436)]);
 
+        // Keyword connection string honors load_balance_hosts=disable, random, and rejects invalid values.
+        let (kw_default, _) = config("host=a,b port=5433,5434 user=me sslmode=disable").unwrap();
+        assert_eq!(kw_default.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Disable);
+        let (kw_disable, _) = config("host=a,b port=5433,5434 user=me sslmode=disable load_balance_hosts=disable").unwrap();
+        assert_eq!(kw_disable.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Disable);
+        let (kw_random, _) = config("host=a,b,c,d port=5433,5434,5435,5436 user=me sslmode=disable load_balance_hosts=random").unwrap();
+        assert_eq!(kw_random.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Random);
+        assert!(config("host=a,b user=me load_balance_hosts=bogus").is_err());
+
         let (randomized, _) = config(&dsn.replace("load_balance_hosts=disable", "load_balance_hosts=random")).unwrap();
         assert_eq!(randomized.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Random);
         let expected_set: std::collections::BTreeSet<_> = pairs.into_iter().collect();
-        let mut distinct_orders = std::collections::BTreeSet::new();
-        for seed in 0..8u64 {
-            let mut s = host_specs(&randomized);
-            shuffle_with(&mut s, seed);
-            let got: Vec<_> = s
-                .iter()
-                .filter_map(|item| match item {
-                    HostSpec::Tcp { name, port } => Some((*name, *port)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(got.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected_set);
-            distinct_orders.insert(got);
+        for cfg in [&randomized, &kw_random] {
+            let mut distinct_orders = std::collections::BTreeSet::new();
+            for seed in 0..8u64 {
+                let got: Vec<_> = planned_hosts(cfg, Some(seed))
+                    .iter()
+                    .filter_map(|(item, _)| match item {
+                        HostSpec::Tcp { name, port } => Some((*name, *port)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(got.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected_set);
+                distinct_orders.insert(got);
+            }
+            assert!(distinct_orders.len() > 1, "expected random shuffling across seeds");
         }
-        assert!(distinct_orders.len() > 1, "expected random shuffling across seeds");
 
         // Per-host resolved addresses also shuffle under Random.
         let spec = HostSpec::Tcp { name: "multi", port: 5432 };
