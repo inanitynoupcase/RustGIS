@@ -620,60 +620,150 @@ fn redacted(config: &postgres::Config, error: DataError) -> DataError {
     }
 }
 
-/// Every address the configured hosts name, one connection setting each: libpq stops trying a
-/// host's addresses once one gives an answer, so a refused login is not hidden by a later
-/// address that refuses the connection (#5371).
-fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
-    use std::net::ToSocketAddrs;
+/// One configured host/address paired with its port, before any DNS resolution.
+#[derive(Clone, Debug)]
+enum HostSpec<'a> {
+    Addr {
+        host: Option<&'a str>,
+        addr: std::net::IpAddr,
+        port: u16,
+    },
+    Tcp {
+        name: &'a str,
+        port: u16,
+    },
+    #[cfg(unix)]
+    Unix {
+        path: &'a std::path::Path,
+        port: u16,
+    },
+    Raw,
+}
+
+/// SplitMix64 Fisher-Yates shuffle so `load_balance_hosts=random` needs no extra dependency.
+fn shuffle_with<T>(items: &mut [T], mut state: u64) {
+    if items.len() < 2 {
+        return;
+    }
+    for i in (1..items.len()).rev() {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let j = usize::try_from(z % (i as u64 + 1)).unwrap_or(0);
+        items.swap(i, j);
+    }
+}
+
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// Configured hosts paired with their ports without resolving DNS yet.
+fn host_specs(config: &postgres::Config) -> Vec<HostSpec<'_>> {
     let ports = config.get_ports();
     let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
     if !config.get_hostaddrs().is_empty() {
         if (!config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len())
             || (ports.len() > 1 && ports.len() != config.get_hostaddrs().len())
         {
-            return vec![config.clone()];
+            return vec![HostSpec::Raw];
         }
         return config
             .get_hostaddrs()
             .iter()
             .enumerate()
             .map(|(i, addr)| {
-                let host = config.get_hosts().get(i).and_then(|host| match host {
-                    postgres::config::Host::Tcp(name) => Some(name.as_str()),
+                let host = match config.get_hosts().get(i) {
+                    Some(postgres::config::Host::Tcp(name)) => Some(name.as_str()),
                     #[cfg(unix)]
-                    postgres::config::Host::Unix(_) => None,
-                });
-                connect_config_at(config, host, Some(*addr), None, port_for(i))
+                    Some(postgres::config::Host::Unix(_)) => None,
+                    None => None,
+                };
+                HostSpec::Addr { host, addr: *addr, port: port_for(i) }
             })
             .collect();
     }
     // No host is the default local socket.
     if config.get_hosts().is_empty() {
-        return vec![config.clone()];
+        return vec![HostSpec::Raw];
     }
     // A mismatched port list is the driver's error to report, not ours to pick a port for.
     if ports.len() > 1 && ports.len() != config.get_hosts().len() {
-        return vec![config.clone()];
+        return vec![HostSpec::Raw];
     }
-    let mut candidates = Vec::new();
-    for (i, host) in config.get_hosts().iter().enumerate() {
-        let port = port_for(i);
-        match host {
-            postgres::config::Host::Tcp(name) => match (name.as_str(), port).to_socket_addrs() {
-                Ok(addrs) => {
-                    for addr in addrs {
-                        candidates.push(connect_config_at(config, Some(name), Some(addr.ip()), None, port));
-                    }
-                }
-                Err(_) => candidates.push(connect_config_at(config, Some(name), None, None, port)),
-            },
-            #[cfg(unix)]
-            postgres::config::Host::Unix(path) => {
-                candidates.push(connect_config_at(config, None, None, Some(path), port));
+    let specs: Vec<_> = config
+        .get_hosts()
+        .iter()
+        .enumerate()
+        .map(|(i, host)| {
+            let port = port_for(i);
+            match host {
+                postgres::config::Host::Tcp(name) => HostSpec::Tcp { name: name.as_str(), port },
+                #[cfg(unix)]
+                postgres::config::Host::Unix(path) => HostSpec::Unix { path: path.as_path(), port },
             }
-        }
+        })
+        .collect();
+    if specs.is_empty() { vec![HostSpec::Raw] } else { specs }
+}
+
+fn default_resolve(name: &str, port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    Ok((name, port).to_socket_addrs()?.map(|addr| addr.ip()).collect())
+}
+
+/// Resolve one host entry into per-address `postgres::Config` candidates.
+fn resolve_host_candidates(
+    config: &postgres::Config,
+    spec: &HostSpec<'_>,
+    resolve: &mut impl FnMut(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
+    shuffle_seed: Option<u64>,
+) -> Vec<postgres::Config> {
+    match *spec {
+        HostSpec::Addr { host, addr, port } => vec![connect_config_at(config, host, Some(addr), None, port)],
+        HostSpec::Tcp { name, port } => match resolve(name, port) {
+            Ok(mut addrs) if !addrs.is_empty() => {
+                if let Some(seed) = shuffle_seed {
+                    shuffle_with(&mut addrs, seed);
+                }
+                addrs.into_iter().map(|addr| connect_config_at(config, Some(name), Some(addr), None, port)).collect()
+            }
+            Ok(_) | Err(_) => vec![connect_config_at(config, Some(name), None, None, port)],
+        },
+        #[cfg(unix)]
+        HostSpec::Unix { path, port } => vec![connect_config_at(config, None, None, Some(path), port)],
+        HostSpec::Raw => vec![config.clone()],
     }
-    if candidates.is_empty() { vec![config.clone()] } else { candidates }
+}
+
+/// Every address the configured hosts name, one connection setting each: libpq stops trying a
+/// host's addresses once one gives an answer, so a refused login is not hidden by a later
+/// address that refuses the connection (#5371).
+#[cfg(test)]
+fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
+    let mut specs = host_specs(config);
+    let seed = (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed);
+    if let Some(s) = seed {
+        shuffle_with(&mut specs, s);
+    }
+    let mut resolve = default_resolve;
+    let mut candidates = Vec::new();
+    for (idx, spec) in specs.iter().enumerate() {
+        let host_seed = seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        candidates.extend(resolve_host_candidates(config, spec, &mut resolve, host_seed));
+    }
+    candidates
+}
+
+/// Whether `e` came from TLS negotiation, authentication, or the server itself rather than a
+/// transport failure (matches `tokio-postgres`'s `Kind::Tls` / `Kind::Authentication` Display text).
+fn is_protocol_error(e: &postgres::Error) -> bool {
+    refused_login(e)
+        || e.as_db_error().is_some()
+        || matches!(e.to_string().as_str(), "error performing TLS handshake" | "authentication error")
 }
 
 /// [`connect_candidates`]'s copy of the connection settings for one host address.
@@ -752,44 +842,70 @@ fn connect_error(e: postgres::Error) -> DataError {
 /// whether the connection is unencrypted (`sslmode=disable`, or `prefer` when the server offered
 /// no TLS).
 fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Result<(postgres::Client, bool)> {
+    let seed = (config.get_load_balance_hosts() == postgres::config::LoadBalanceHosts::Random).then(random_seed);
+    connect_client_with(config, tls, writable, default_resolve, seed)
+}
+
+fn connect_client_with(
+    config: &postgres::Config,
+    tls: &Tls,
+    writable: bool,
+    mut resolve: impl FnMut(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
+    shuffle_seed: Option<u64>,
+) -> Result<(postgres::Client, bool)> {
     let tls_config = match tls {
         Tls::Disable => None,
         Tls::Unverified | Tls::Verified(_) => Some(rustls_config(tls)?),
     };
-    let mut last_error = None;
-    for candidate in connect_candidates(config) {
-        let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let attempt = match &tls_config {
-            None => candidate.connect(postgres::NoTls),
-            Some(config) => candidate
-                .connect(TrackTls { inner: tokio_postgres_rustls::MakeRustlsConnect::new(config.clone()), handshake: handshake.clone() }),
-        };
-        let mut client = match attempt {
-            Ok(client) => client,
-            Err(e) => {
-                if refused_login(&e) || e.as_db_error().is_some() {
-                    return Err(connect_error(e));
-                }
-                last_error = Some(e);
-                continue;
-            }
-        };
-        let plain = match tls {
-            Tls::Disable => true,
-            Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
-            Tls::Verified(_) => false,
-        };
-        let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
-        // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
-        // (`+00`), so a date-time with a zone reads as that instant.
-        client
-            .batch_execute(&format!(
-                "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
-            ))
-            .map_err(err)?;
-        return Ok((client, plain));
+    let mut specs = host_specs(config);
+    if let Some(seed) = shuffle_seed {
+        shuffle_with(&mut specs, seed);
     }
-    Err(last_error.map(connect_error).unwrap_or_else(|| DataError::Format("no host to connect to".into())))
+    let multi_host = specs.len() > 1;
+    let mut preferred_error = None;
+    let mut last_error = None;
+    for (idx, spec) in specs.iter().enumerate() {
+        let host_seed = shuffle_seed.map(|s| s.wrapping_add(idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for candidate in resolve_host_candidates(config, spec, &mut resolve, host_seed) {
+            let handshake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let attempt = match &tls_config {
+                None => candidate.connect(postgres::NoTls),
+                Some(config) => candidate.connect(TrackTls {
+                    inner: tokio_postgres_rustls::MakeRustlsConnect::new(config.clone()),
+                    handshake: handshake.clone(),
+                }),
+            };
+            let mut client = match attempt {
+                Ok(client) => client,
+                Err(e) => {
+                    if is_protocol_error(&e) {
+                        if !multi_host {
+                            return Err(connect_error(e));
+                        }
+                        preferred_error.get_or_insert(e);
+                        break;
+                    }
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            let plain = match tls {
+                Tls::Disable => true,
+                Tls::Unverified => !handshake.load(std::sync::atomic::Ordering::Relaxed),
+                Tls::Verified(_) => false,
+            };
+            let read_only = if writable { "" } else { "SET default_transaction_read_only = on; " };
+            // Dates as text in ISO 8601 whatever the server's own settings, and `timestamptz` in UTC
+            // (`+00`), so a date-time with a zone reads as that instant.
+            client
+                .batch_execute(&format!(
+                    "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
+                ))
+                .map_err(err)?;
+            return Ok((client, plain));
+        }
+    }
+    Err(preferred_error.or(last_error).map(connect_error).unwrap_or_else(|| DataError::Format("no host to connect to".into())))
 }
 
 /// Tracks whether the final socket connected by `tokio-postgres` completed a TLS handshake,
@@ -4269,5 +4385,164 @@ mod tests {
             assert_eq!(candidate.get_hosts().len(), 1);
             assert_eq!(candidate.get_hostaddrs(), std::slice::from_ref(addr));
         }
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn tls_handshake_error_survives_later_connection_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 8];
+                let _ = stream.read_exact(&mut req);
+                let _ = stream.write_all(b"S");
+                let _ = stream.write_all(b"not-tls\r\n");
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=require")).unwrap();
+        let err = connect_client_with(&cfg, &tls, false, default_resolve, None).err().unwrap();
+        server.join().unwrap();
+        assert!(err.to_string().contains("TLS handshake"), "expected TLS error, got: {err}");
+    }
+
+    #[test]
+    fn unsupported_auth_error_survives_later_connection_refused() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                if stream.read_exact(&mut hdr).is_ok() {
+                    let len = u32::from_be_bytes(hdr) as usize;
+                    let mut rest = vec![0u8; len.saturating_sub(4)];
+                    let _ = stream.read_exact(&mut rest);
+                }
+                // AuthenticationKerberosV5 ('R', len=8, code=2)
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (cfg, tls) = config(&format!("hostaddr=127.0.0.1,127.0.0.1 port={port},{dead} user=me sslmode=disable")).unwrap();
+        let err = connect_client_with(&cfg, &tls, false, default_resolve, None).err().unwrap();
+        server.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("authentication error") || msg.contains("unsupported authentication"), "expected auth error, got: {msg}");
+    }
+
+    #[test]
+    fn connect_client_resolves_hosts_lazily() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                if stream.read_exact(&mut hdr).is_ok() {
+                    let len = u32::from_be_bytes(hdr) as usize;
+                    let mut rest = vec![0u8; len.saturating_sub(4)];
+                    let _ = stream.read_exact(&mut rest);
+                }
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 2]);
+            })
+            .unwrap();
+        let dead = closed_port();
+        let (single_cfg, single_tls) = config(&format!("host=first.invalid port={port} user=me sslmode=disable")).unwrap();
+        let mut seen_single = Vec::new();
+        let _ = connect_client_with(
+            &single_cfg,
+            &single_tls,
+            false,
+            |name, p| {
+                seen_single.push((name.to_string(), p));
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            },
+            None,
+        );
+        server.join().unwrap();
+        assert_eq!(seen_single, vec![("first.invalid".to_string(), port)]);
+
+        // Multi-host resolves host 2 only after host 1 has been attempted.
+        let (multi_cfg, multi_tls) = config(&format!("host=one.invalid,two.invalid port={dead},{dead} user=me sslmode=disable")).unwrap();
+        let mut seen_multi = Vec::new();
+        let _ = connect_client_with(
+            &multi_cfg,
+            &multi_tls,
+            false,
+            |name, p| {
+                seen_multi.push((name.to_string(), p));
+                Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            },
+            None,
+        );
+        assert_eq!(seen_multi, vec![("one.invalid".to_string(), dead), ("two.invalid".to_string(), dead)]);
+    }
+
+    #[test]
+    fn load_balance_hosts_random_shuffles_and_preserves_host_port_pairs() {
+        let dsn = "postgresql://me@a:5433,b:5434,c:5435,d:5436/db?sslmode=disable&load_balance_hosts=disable";
+        let (disabled, _) = config(dsn).unwrap();
+        let specs = host_specs(&disabled);
+        let pairs: Vec<_> = specs
+            .iter()
+            .filter_map(|s| match s {
+                HostSpec::Tcp { name, port } => Some((*name, *port)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pairs, vec![("a", 5433), ("b", 5434), ("c", 5435), ("d", 5436)]);
+
+        let (randomized, _) = config(&dsn.replace("load_balance_hosts=disable", "load_balance_hosts=random")).unwrap();
+        assert_eq!(randomized.get_load_balance_hosts(), postgres::config::LoadBalanceHosts::Random);
+        let expected_set: std::collections::BTreeSet<_> = pairs.into_iter().collect();
+        let mut distinct_orders = std::collections::BTreeSet::new();
+        for seed in 0..8u64 {
+            let mut s = host_specs(&randomized);
+            shuffle_with(&mut s, seed);
+            let got: Vec<_> = s
+                .iter()
+                .filter_map(|item| match item {
+                    HostSpec::Tcp { name, port } => Some((*name, *port)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(got.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected_set);
+            distinct_orders.insert(got);
+        }
+        assert!(distinct_orders.len() > 1, "expected random shuffling across seeds");
+
+        // Per-host resolved addresses also shuffle under Random.
+        let spec = HostSpec::Tcp { name: "multi", port: 5432 };
+        let mut ip_orders = std::collections::BTreeSet::new();
+        for seed in 0..8u64 {
+            let got: Vec<_> = resolve_host_candidates(
+                &randomized,
+                &spec,
+                &mut |_, _| {
+                    Ok(vec![
+                        "127.0.0.1".parse().unwrap(),
+                        "127.0.0.2".parse().unwrap(),
+                        "127.0.0.3".parse().unwrap(),
+                        "127.0.0.4".parse().unwrap(),
+                    ])
+                },
+                Some(seed),
+            )
+            .into_iter()
+            .map(|c| c.get_hostaddrs()[0])
+            .collect();
+            ip_orders.insert(got);
+        }
+        assert!(ip_orders.len() > 1, "expected per-host address shuffling across seeds");
     }
 }
