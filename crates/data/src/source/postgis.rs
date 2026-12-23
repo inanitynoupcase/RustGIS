@@ -628,19 +628,13 @@ fn open_client(config: &postgres::Config, host_passwords: &HostPasswords, tls: &
     connect_client(config, host_passwords, tls, writable).map_err(|e| redacted_with(config, host_passwords, e))
 }
 
-fn redacted(config: &postgres::Config, error: DataError) -> DataError {
-    match config.get_password().and_then(|p| std::str::from_utf8(p).ok()) {
-        Some(password) => error.redact_secret(password),
-        None => error,
+fn redacted_with(config: &postgres::Config, host_passwords: &HostPasswords, error: DataError) -> DataError {
+    let mut secrets: Vec<&str> = Vec::with_capacity(host_passwords.len() + 1);
+    if let Some(password) = config.get_password().and_then(|p| std::str::from_utf8(p).ok()) {
+        secrets.push(password);
     }
-}
-
-fn redacted_with(config: &postgres::Config, host_passwords: &HostPasswords, mut error: DataError) -> DataError {
-    error = redacted(config, error);
-    for password in host_passwords.values() {
-        error = error.redact_secret(password);
-    }
-    error
+    secrets.extend(host_passwords.values().map(String::as_str));
+    error.redact_secrets(&secrets)
 }
 
 /// One configured host/address paired with its port, before any DNS resolution.
@@ -796,12 +790,13 @@ fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
 }
 
 /// Whether `e` came from TLS negotiation or an unsupported authentication method rather than a
-/// transport failure (matches `tokio-postgres`'s `Kind::Tls` / `Kind::Authentication` Display text).
+/// transport failure (matches `tokio-postgres` 0.7's `Kind::Tls` / `Kind::Authentication` Display
+/// text).
 fn is_tls_or_auth_error(e: &postgres::Error) -> bool {
     matches!(e.to_string().as_str(), "error performing TLS handshake" | "authentication error")
 }
 
-/// [`connect_candidates`]'s copy of the connection settings for one host address.
+/// [`resolve_host_candidates`]'s copy of the connection settings for one host address.
 fn connect_config_at(
     config: &postgres::Config,
     host: Option<&str>,
@@ -886,6 +881,47 @@ fn connect_client(
     connect_client_with(config, host_passwords, tls, writable, default_resolve, seed)
 }
 
+/// How `connect_client_with` responds to an error from a connect or session-init step.
+enum AttemptFlow {
+    Return(DataError),
+    NextHost,
+    NextAddress,
+}
+
+/// Classifies a connect or session-init error. On total failure, precedence is:
+/// 1) first login refusal (`DataError::Login`), so credential callers always see a rejected login;
+/// 2) first protocol/server error (DB error, TLS handshake, or unsupported auth), kept over later
+///    transport or failover errors;
+/// 3) last transport error.
+fn record_attempt_error(
+    e: postgres::Error,
+    multi_host: bool,
+    login_error: &mut Option<postgres::Error>,
+    preferred_error: &mut Option<postgres::Error>,
+    last_error: &mut Option<postgres::Error>,
+) -> AttemptFlow {
+    if refused_login(&e) {
+        if !multi_host {
+            return AttemptFlow::Return(connect_error(e));
+        }
+        login_error.get_or_insert(e);
+        return AttemptFlow::NextHost;
+    }
+    if e.as_db_error().is_some() {
+        if !multi_host {
+            return AttemptFlow::Return(connect_error(e));
+        }
+        preferred_error.get_or_insert(e);
+        return AttemptFlow::NextHost;
+    }
+    if is_tls_or_auth_error(&e) {
+        preferred_error.get_or_insert(e);
+        return AttemptFlow::NextAddress;
+    }
+    *last_error = Some(e);
+    AttemptFlow::NextAddress
+}
+
 fn connect_client_with(
     config: &postgres::Config,
     host_passwords: &HostPasswords,
@@ -921,28 +957,11 @@ fn connect_client_with(
             };
             let mut client = match attempt {
                 Ok(client) => client,
-                Err(e) => {
-                    if refused_login(&e) {
-                        if !multi_host {
-                            return Err(connect_error(e));
-                        }
-                        login_error.get_or_insert(e);
-                        break;
-                    }
-                    if e.as_db_error().is_some() {
-                        if !multi_host {
-                            return Err(connect_error(e));
-                        }
-                        preferred_error.get_or_insert(e);
-                        break;
-                    }
-                    if is_tls_or_auth_error(&e) {
-                        preferred_error.get_or_insert(e);
-                        continue;
-                    }
-                    last_error = Some(e);
-                    continue;
-                }
+                Err(e) => match record_attempt_error(e, multi_host, &mut login_error, &mut preferred_error, &mut last_error) {
+                    AttemptFlow::Return(err) => return Err(err),
+                    AttemptFlow::NextHost => break,
+                    AttemptFlow::NextAddress => continue,
+                },
             };
             let plain = match tls {
                 Tls::Disable => true,
@@ -955,22 +974,11 @@ fn connect_client_with(
             if let Err(e) = client.batch_execute(&format!(
                 "{read_only}SET statement_timeout = '{STATEMENT_TIMEOUT}'; SET extra_float_digits = 3; SET DateStyle = 'ISO, YMD'; SET TimeZone = 'UTC';"
             )) {
-                if refused_login(&e) {
-                    if !multi_host {
-                        return Err(connect_error(e));
-                    }
-                    login_error.get_or_insert(e);
-                    break;
+                match record_attempt_error(e, multi_host, &mut login_error, &mut preferred_error, &mut last_error) {
+                    AttemptFlow::Return(err) => return Err(err),
+                    AttemptFlow::NextHost => break,
+                    AttemptFlow::NextAddress => continue,
                 }
-                if e.as_db_error().is_some() {
-                    if !multi_host {
-                        return Err(err(e));
-                    }
-                    preferred_error.get_or_insert(e);
-                    break;
-                }
-                last_error = Some(e);
-                continue;
             }
             return Ok((client, plain));
         }
@@ -1191,19 +1199,23 @@ fn connect_as(dsn: &str, ask: bool, writable: bool) -> Result<Arc<Conn>> {
 
 fn connect_with(dsn: &str, ask: bool, writable: bool, given: Option<&str>) -> Result<Arc<Conn>> {
     let (mut config, tls) = config(dsn)?;
-    let explicit_password = given
-        .map(str::to_string)
-        .or_else(|| super::duckdb::remembered_password(dsn))
-        .or_else(|| ask.then(|| super::duckdb::ambient_password("postgres")).flatten());
+    // Precedence matches libpq: an explicit typed/remembered password or DSN `password=` takes
+    // priority over ambient `PGPASSWORD` and the password file (which only apply when `ask`).
     let mut host_passwords = HostPasswords::new();
-    let password = if explicit_password.is_some() || config.get_password().is_some() || !ask {
-        explicit_password
-    } else if host_specs(&config).len() <= 1 {
-        pgpass(&config)
-    } else {
-        host_passwords = pgpass_for_hosts(&config);
-        None
-    };
+    let password = given.map(str::to_string).or_else(|| super::duckdb::remembered_password(dsn)).or_else(|| {
+        if !ask || config.get_password().is_some() {
+            return None;
+        }
+        if let Some(p) = super::duckdb::ambient_password("postgres") {
+            return Some(p);
+        }
+        if host_specs(&config).len() <= 1 {
+            pgpass(&config)
+        } else {
+            host_passwords = pgpass_for_hosts(&config);
+            None
+        }
+    });
     let live_auth = if !host_passwords.is_empty() { LiveAuth::PerHost(host_passwords.clone()) } else { LiveAuth::Shared(password.clone()) };
     // A connection opened with another password (one given since) or one whose client already
     // closed isn't shared.
@@ -4841,6 +4853,51 @@ mod tests {
         assert_eq!(saw_a_pw.lock().unwrap().as_deref(), Some("secret-for-a"));
         assert!(saw_b_pw.lock().unwrap().is_none(), "host B must never receive host A's password");
         assert!(matches!(err, DataError::Login(_)), "expected DataError::Login, got: {err:?}");
+
+        // Overlapping host passwords redact against the original message so a shorter prefix
+        // cannot expose a longer password's tail.
+        let mut overlapping = HostPasswords::new();
+        overlapping.insert(("a.invalid".into(), 5432), "prefix-".into());
+        overlapping.insert(("b.invalid".into(), 5432), "prefix-sensitive-tail".into());
+        let masked = redacted_with(&cfg, &overlapping, DataError::Login("rejected prefix-sensitive-tail for user".into()));
+        assert!(matches!(masked, DataError::Login(_)));
+        assert_eq!(masked.to_string(), "rejected ******** for user");
+
+        // An explicit password in the DSN is kept over host_passwords.
+        let host_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_c = host_c.local_addr().unwrap().port();
+        let saw_c_pw = Arc::new(Mutex::new(None::<String>));
+        let saw_c_clone = saw_c_pw.clone();
+        let s_c = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut stream, _) = host_c.accept().unwrap();
+                read_startup(&mut stream);
+                let _ = stream.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
+                let mut tag = [0u8; 5];
+                if stream.read_exact(&mut tag).is_ok() && tag[0] == b'p' {
+                    let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
+                    let mut pw = vec![0u8; len.saturating_sub(4)];
+                    if stream.read_exact(&mut pw).is_ok() {
+                        *saw_c_clone.lock().unwrap() = Some(String::from_utf8_lossy(&pw).trim_end_matches('\0').to_string());
+                    }
+                }
+                let _ = stream.write_all(&pg_error_response("28P01", "password authentication failed"));
+            })
+            .unwrap();
+        let (dsn_pw_cfg, dsn_pw_tls) =
+            config(&format!("host=c.invalid port={port_c} dbname=gis user=me password=from-dsn sslmode=disable")).unwrap();
+        let mut pgpass_for_c = HostPasswords::new();
+        pgpass_for_c.insert(("c.invalid".into(), port_c), "from-pgpass".into());
+        let _ = connect_client_with(
+            &dsn_pw_cfg,
+            &pgpass_for_c,
+            &dsn_pw_tls,
+            false,
+            |_, _| Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]),
+            None,
+        );
+        s_c.join().unwrap();
+        assert_eq!(saw_c_pw.lock().unwrap().as_deref(), Some("from-dsn"));
     }
 
     #[test]
