@@ -295,8 +295,9 @@ enum Tls {
     Verified(Option<std::path::PathBuf>),
 }
 
-/// Host-scoped passwords from libpq's password file, keyed by `(pgpass_host, port)` so a
-/// multi-host connection never hands one endpoint's password-file entry to another.
+/// Host-scoped passwords from libpq's password file, keyed by the `(host, port)` each configured
+/// host is matched by ([`spec_pgpass_key`]), so a multi-host connection never hands one endpoint's
+/// password-file entry to another.
 type HostPasswords = std::collections::BTreeMap<(String, u16), String>;
 
 /// A connection to a server, shared by every layer read from it (a database of many tables
@@ -4862,6 +4863,10 @@ mod tests {
         let masked = redacted_with(&cfg, &overlapping, DataError::Login("rejected prefix-sensitive-tail for user".into()));
         assert!(matches!(masked, DataError::Login(_)));
         assert_eq!(masked.to_string(), "rejected ******** for user");
+
+        // Self-overlapping secrets are also masked across every overlapping match.
+        let self_overlap = DataError::Format("echo ababababa end".into()).redact_secrets(&["ababa"]);
+        assert_eq!(self_overlap.to_string(), "echo ******** end");
 
         // An explicit password in the DSN is kept over host_passwords.
         let host_c = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -225,8 +225,10 @@ fn without_secrets(message: String, secrets: &[&str]) -> String {
         if secret.is_empty() {
             continue;
         }
-        for (start, matched) in message.match_indices(secret) {
-            spans.push((start, start + matched.len()));
+        for (start, _) in message.char_indices() {
+            if message.get(start..).is_some_and(|rest| rest.starts_with(secret)) {
+                spans.push((start, start + secret.len()));
+            }
         }
     }
     if spans.is_empty() {
