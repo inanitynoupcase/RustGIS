@@ -1340,7 +1340,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // Each table scrolls by itself: another one shown starts at its first row and column. By the
     // project too, as another one's standalone tables have the same ids.
     let scroll = (key, app.session.opened);
-    egui::ScrollArea::horizontal().id_salt(scroll).show(ui, |ui| {
+    egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
         // The table's width on screen.
         let view = ui.clip_rect().x_range();
         let mut tb = TableBuilder::new(ui)
@@ -2190,6 +2190,47 @@ mod tests {
             scrolled(&mut h);
             assert!(h.query_by_label(&format!("{name} a 0")).is_none(), "{name}: scrolled down");
         }
+    }
+
+    /// With only a few rows and columns wider than the pane, the horizontal scrollbar stays at
+    /// the bottom of the pane instead of sitting over the last row (#5675).
+    #[test]
+    fn table_horizontal_scrollbar_stays_at_bottom_of_pane() {
+        let columns = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+        let mut ds = Dataset::new("Wide", rustgis_engine::data::GeometryType::None, fields(&columns));
+        ds.push(None, columns.iter().map(|c| V::Text(format!("only row {c}"))).collect());
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let id = app.session.map_mut().add_dataset(ds);
+        app.session.table_layer = Some(id);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(500.0, 400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let row = h.get_by_label("only row a").rect();
+        assert!(row.bottom() < 300.0, "single row sits well above pane bottom: {row:?}");
+
+        let bar_y = |h: &mut egui_kittest::Harness<'_, RustGisApp>, hover_y: f32| -> Option<f32> {
+            h.hover_at(egui::pos2(120.0, hover_y));
+            h.run_steps(6);
+            h.output()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.width() > 60.0 && r.rect.height() >= 3.0 && r.rect.height() <= 16.0 && r.rect.min.y > row.top() =>
+                    {
+                        Some(r.rect.center().y)
+                    }
+                    _ => None,
+                })
+                .next_back()
+        };
+        let at_bottom = bar_y(&mut h, 394.0);
+        assert!(at_bottom.is_some_and(|y| y > 370.0), "expected horizontal scrollbar near pane bottom, got {at_bottom:?} (row={row:?})");
     }
 
     /// The values of a one-column table in the order the table lists them.
